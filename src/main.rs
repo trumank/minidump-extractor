@@ -13,6 +13,19 @@ struct Args {
     output: Option<PathBuf>,
 }
 
+fn print_available_modules(modules: &MinidumpModuleList) {
+    println!("Available modules:");
+    for module in modules.iter() {
+        let base_address = module.raw.base_of_image;
+        let size = module.raw.size_of_image as u64;
+        let end_address = base_address + size;
+        println!(
+            "  0x{:X} - 0x{:X} ({} bytes) {}",
+            base_address, end_address, size, module.name
+        );
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -57,10 +70,7 @@ fn main() -> Result<()> {
 
             if !found {
                 println!("Module '{}' not found in minidump", target_module_name);
-                println!("Available modules:");
-                for module in modules.iter() {
-                    println!("  {}", module.name);
-                }
+                print_available_modules(&modules);
             }
         }
         None => {
@@ -84,10 +94,7 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!("No main module found in minidump");
-                println!("Available modules:");
-                for module in modules.iter() {
-                    println!("  {}", module.name);
-                }
+                print_available_modules(&modules);
                 return Err(anyhow::anyhow!("No main module to extract"));
             }
         }
