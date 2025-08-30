@@ -108,17 +108,35 @@ fn extract_module_to_file(
     memory: &UnifiedMemoryList,
     output_path: &PathBuf,
 ) -> Result<()> {
-    let base_address = module.raw.base_of_image;
+    let module_base = module.raw.base_of_image;
     let size = module.raw.size_of_image as u64;
-    let end_address = base_address + size;
+    let end_address = module_base + size;
 
     println!(
         "Module: {} (0x{:X} - 0x{:X}, {} bytes)",
-        module.name, base_address, end_address, size
+        module.name, module_base, end_address, size
     );
 
-    let module_data = extract_memory_region(memory, base_address, size)?;
-    let pe_data = reconstruct_pe_file(&module_data, base_address)?;
+    // First, try to read the PE header at the module base to get the actual image base
+    let actual_base = match get_pe_image_base(memory, module_base) {
+        Ok(image_base) => {
+            if image_base != module_base {
+                println!(
+                    "Detected unpacked executable: module base 0x{:X}, PE image base 0x{:X}",
+                    module_base, image_base
+                );
+                image_base
+            } else {
+                module_base
+            }
+        }
+        Err(_) => {
+            println!("Could not read PE header at module base, using module base address");
+            module_base
+        }
+    };
+
+    let pe_data = reconstruct_pe_from_sections(memory, actual_base)?;
 
     fs::write(output_path, &pe_data).context(format!(
         "Failed to write module to {}",
@@ -128,116 +146,159 @@ fn extract_module_to_file(
     Ok(())
 }
 
-fn extract_memory_region(
-    memory: &UnifiedMemoryList,
-    base_address: u64,
-    size: u64,
-) -> Result<Vec<u8>> {
-    let end_address = base_address + size;
-    let mut module_data = vec![0u8; size as usize];
+fn get_pe_image_base(memory: &UnifiedMemoryList, module_base: u64) -> Result<u64> {
+    // Read DOS header
+    let dos_header = extract_page_data(memory, module_base, 64)?;
+    let nt_offset = read_u32_le(&dos_header, 0x3C)? as u64;
 
+    // Read NT headers (enough to get ImageBase)
+    let nt_headers = extract_page_data(memory, module_base + nt_offset, 64)?;
+
+    // Check if it's PE32 or PE32+
+    let magic = read_u16_le(&nt_headers, 24)?; // OptionalHeader.Magic
+
+    let image_base = match magic {
+        0x10b => read_u32_le(&nt_headers, 24 + 28)? as u64, // PE32: ImageBase at offset 28
+        0x20b => read_u64_le(&nt_headers, 24 + 24)?,        // PE32+: ImageBase at offset 24
+        _ => return Err(anyhow::anyhow!("Invalid PE magic: 0x{:X}", magic)),
+    };
+
+    Ok(image_base)
+}
+
+fn extract_page_data(memory: &UnifiedMemoryList, address: u64, size: u64) -> Result<Vec<u8>> {
+    let mut data = vec![0u8; size as usize];
+    let request_end = address + size;
+    let mut covered = false;
+
+    // Iterate through all memory regions to find overlaps
     for mem_region in memory.by_addr() {
         let mem_base = mem_region.base_address();
-        let mem_size = mem_region.size();
-        let mem_end = mem_base + mem_size;
+        let mem_end = mem_base + mem_region.size();
 
-        if mem_base < end_address && mem_end > base_address {
-            let overlap_start = mem_base.max(base_address);
-            let overlap_end = mem_end.min(end_address);
+        // Check if this memory region overlaps with our requested range
+        if mem_base < request_end && mem_end > address {
+            let overlap_start = mem_base.max(address);
+            let overlap_end = mem_end.min(request_end);
             let overlap_size = overlap_end - overlap_start;
 
             if overlap_size > 0 {
-                let mem_offset = overlap_start.saturating_sub(mem_base);
-                let module_offset = overlap_start - base_address;
+                // Calculate offsets
+                let mem_offset = overlap_start - mem_base;
+                let data_offset = overlap_start - address;
 
-                let src_start = mem_offset as usize;
-                let src_end = (mem_offset + overlap_size) as usize;
-                let dst_start = module_offset as usize;
-                let dst_end = (module_offset + overlap_size) as usize;
+                // Bounds check
+                if mem_offset as usize + overlap_size as usize <= mem_region.bytes().len() {
+                    let src_start = mem_offset as usize;
+                    let src_end = src_start + overlap_size as usize;
+                    let dst_start = data_offset as usize;
+                    let dst_end = dst_start + overlap_size as usize;
 
-                if src_end <= mem_region.bytes().len() && dst_end <= module_data.len() {
-                    module_data[dst_start..dst_end]
-                        .copy_from_slice(&mem_region.bytes()[src_start..src_end]);
+                    if dst_end <= data.len() {
+                        data[dst_start..dst_end]
+                            .copy_from_slice(&mem_region.bytes()[src_start..src_end]);
+                        covered = true;
+                    }
                 }
             }
         }
     }
 
-    Ok(module_data)
+    if covered {
+        Ok(data)
+    } else {
+        Err(anyhow::anyhow!(
+            "No memory regions found for address range 0x{:X} - 0x{:X}",
+            address,
+            request_end
+        ))
+    }
 }
 
-fn reconstruct_pe_file(memory_data: &[u8], _base_address: u64) -> Result<Vec<u8>> {
-    if memory_data.len() < 0x40 {
-        return Err(anyhow::anyhow!("Invalid PE: too small"));
-    }
+fn reconstruct_pe_from_sections(memory: &UnifiedMemoryList, base_address: u64) -> Result<Vec<u8>> {
+    // First, read the DOS header and NT headers
+    let dos_header = extract_page_data(memory, base_address, 64)?;
+    let nt_offset = read_u32_le(&dos_header, 0x3C)? as u64;
 
-    let dos_header = &memory_data[0..64];
-    let nt_offset = read_u32_le(memory_data, 0x3C)? as usize;
+    let nt_headers = extract_page_data(memory, base_address + nt_offset, 248)?;
 
-    if nt_offset + 248 > memory_data.len() {
-        return Err(anyhow::anyhow!("Invalid PE: NT headers out of bounds"));
-    }
+    // Parse NT headers
+    let num_sections = read_u16_le(&nt_headers, 6)? as usize;
+    let opt_header_size = read_u16_le(&nt_headers, 20)? as usize;
 
-    // NT Headers layout: PE signature (4) + COFF header (20) + Optional header (variable)
-    let file_alignment = read_u32_le(memory_data, nt_offset + 56)?;
-    let num_sections = read_u16_le(memory_data, nt_offset + 6)? as usize;
-    let opt_header_size = read_u16_le(memory_data, nt_offset + 20)? as usize;
+    // Calculate section table offset and read section headers
+    let section_table_offset = nt_offset + 24 + opt_header_size as u64;
+    let section_table_size = (num_sections * 40) as u64;
+    let section_headers = extract_page_data(
+        memory,
+        base_address + section_table_offset,
+        section_table_size,
+    )?;
 
-    // Section table starts after PE sig (4) + COFF header (20) + Optional header
-    let section_table_offset = nt_offset + 24 + opt_header_size;
-    let headers_end = align_up(
-        section_table_offset + (num_sections * 40),
-        file_alignment as usize,
-    );
+    // Copy all headers first
+    let headers_data = extract_page_data(
+        memory,
+        base_address,
+        section_table_offset + section_table_size,
+    )?;
 
-    let mut output = Vec::new();
-    output.extend_from_slice(dos_header);
-    output.extend_from_slice(&memory_data[64..section_table_offset]);
-
-    let mut file_offset = headers_end;
-
+    // Find the maximum file offset to determine output size
+    let mut max_file_end = 0u32;
     for i in 0..num_sections {
-        let section_header_start = section_table_offset + (i * 40);
-        if section_header_start + 40 > memory_data.len() {
+        let section_header_start = i * 40;
+        if section_header_start + 40 > section_headers.len() {
+            continue;
+        }
+
+        let pointer_to_raw_data = read_u32_le(&section_headers, section_header_start + 20)?;
+        let size_of_raw_data = read_u32_le(&section_headers, section_header_start + 16)?;
+
+        if pointer_to_raw_data > 0 && size_of_raw_data > 0 {
+            max_file_end = max_file_end.max(pointer_to_raw_data + size_of_raw_data);
+        }
+    }
+
+    // Create output buffer sized to fit all sections
+    let mut output = vec![0u8; max_file_end as usize];
+
+    // Copy headers
+    output[0..headers_data.len()].copy_from_slice(&headers_data);
+
+    // Process each section
+    for i in 0..num_sections {
+        let section_header_start = i * 40;
+        if section_header_start + 40 > section_headers.len() {
             break;
         }
 
-        let virtual_size = read_u32_le(memory_data, section_header_start + 8)? as usize;
+        let virtual_address = read_u32_le(&section_headers, section_header_start + 12)? as u64;
+        let virtual_size = read_u32_le(&section_headers, section_header_start + 8)? as u64;
+        let pointer_to_raw_data =
+            read_u32_le(&section_headers, section_header_start + 20)? as usize;
+        let size_of_raw_data = read_u32_le(&section_headers, section_header_start + 16)? as usize;
 
-        let size_of_raw_data = align_up(virtual_size, file_alignment as usize);
-
-        output.extend_from_slice(&memory_data[section_header_start..section_header_start + 16]);
-        write_u32_le(&mut output, size_of_raw_data as u32);
-        write_u32_le(&mut output, file_offset as u32);
-        output
-            .extend_from_slice(&memory_data[section_header_start + 24..section_header_start + 40]);
-
-        file_offset += size_of_raw_data;
-    }
-
-    while output.len() < headers_end {
-        output.push(0);
-    }
-
-    for i in 0..num_sections {
-        let section_header_start = section_table_offset + (i * 40);
-        if section_header_start + 40 > memory_data.len() {
-            break;
+        // Skip sections with no file data
+        if pointer_to_raw_data == 0 || size_of_raw_data == 0 {
+            continue;
         }
 
-        let virtual_address = read_u32_le(memory_data, section_header_start + 12)? as usize;
-        let virtual_size = read_u32_le(memory_data, section_header_start + 8)? as usize;
+        println!(
+            "Processing section {} at 0x{:X}, virtual size {}, file offset 0x{:X}, file size {}",
+            i,
+            base_address + virtual_address,
+            virtual_size,
+            pointer_to_raw_data,
+            size_of_raw_data
+        );
 
-        let size_of_raw_data = align_up(virtual_size, file_alignment as usize);
+        // Extract section data from memory (use the smaller of virtual_size and size_of_raw_data)
+        let data_size = std::cmp::min(virtual_size, size_of_raw_data as u64);
+        let section_data = extract_page_data(memory, base_address + virtual_address, data_size)?;
 
-        if virtual_address + virtual_size <= memory_data.len() {
-            let section_data = &memory_data[virtual_address..virtual_address + virtual_size];
-            output.extend_from_slice(section_data);
-
-            let padding = size_of_raw_data - virtual_size;
-            output.extend(vec![0u8; padding]);
-        } else {
-            output.extend(vec![0u8; size_of_raw_data]);
+        // Place section data at its original file offset
+        if pointer_to_raw_data + section_data.len() <= output.len() {
+            output[pointer_to_raw_data..pointer_to_raw_data + section_data.len()]
+                .copy_from_slice(&section_data);
         }
     }
 
@@ -264,6 +325,10 @@ fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
 
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(read(data, offset)?))
+}
+
+fn read_u64_le(data: &[u8], offset: usize) -> Result<u64> {
+    Ok(u64::from_le_bytes(read(data, offset)?))
 }
 
 fn write_u32_le(output: &mut Vec<u8>, value: u32) {
