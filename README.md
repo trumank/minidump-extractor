@@ -1,6 +1,6 @@
 # minidump-extractor
 
-Small utility to extract modules (DLL/EXE) from full process memory minidumps with *valid-enough* headers for analysis.
+Small utility to extract modules (DLL/EXE/Elf) from full process memory minidumps with *valid-enough* headers for analysis.
 
 ## usage
 
